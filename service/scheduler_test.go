@@ -188,11 +188,11 @@ func TestCheckHighSeverityIncidentsTriggersAlert(t *testing.T) {
 	// CreateHighSeverityReportRequest inserts one report request per incident (dispatch=false).
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "high_severity", sqlmock.AnyArg(), sqlmock.AnyArg(), "UTC", sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST987654321098765432109876", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109876"))
 
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "high_severity", sqlmock.AnyArg(), sqlmock.AnyArg(), "UTC", sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST987654321098765432109877", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109877"))
 
 	if err := s.checkHighSeverityIncidents(); err != nil {
 		t.Fatal(err)
@@ -336,7 +336,7 @@ func TestCreateDailyReportRequest(t *testing.T) {
 	// First call - should insert
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "daily", sqlmock.AnyArg(), sqlmock.AnyArg(), "Asia/Jakarta", sqlmock.AnyArg(), "").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST123456789012345678901234", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST123456789012345678901234"))
 
 	resp, err := s.CreateDailyReportRequest(context.Background(), "2026-08-16", "Asia/Jakarta")
 	require.NoError(t, err)
@@ -358,10 +358,14 @@ func TestCreateDailyReportRequest_Duplicate(t *testing.T) {
 		DefaultTimezone: "Asia/Jakarta",
 	})
 
-	// Second call with same hash - should return existing
+	// Second call with same hash - INSERT conflicts (no row returned) and the
+	// existing request id is read back without updating the row.
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "daily", sqlmock.AnyArg(), sqlmock.AnyArg(), "Asia/Jakarta", sqlmock.AnyArg(), "").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST123456789012345678901234", false))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT id FROM report_requests WHERE idempotency_hash").
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST123456789012345678901234"))
 
 	resp, err := s.CreateDailyReportRequest(context.Background(), "2026-08-16", "Asia/Jakarta")
 	require.NoError(t, err)
@@ -410,7 +414,7 @@ func TestCreateHighSeverityReportRequest_WithExplicitIncidents(t *testing.T) {
 	// Insert report request for the incident
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "high_severity", sqlmock.AnyArg(), sqlmock.AnyArg(), "Asia/Jakarta", sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST987654321098765432109876", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109876"))
 
 	resp, err := s.CreateHighSeverityReportRequest(context.Background(), []string{"inc_01TEST123456789012345678901234"}, false, false)
 	require.NoError(t, err)
@@ -427,10 +431,13 @@ func TestCreateHighSeverityReportRequest_DuplicatePerIncident(t *testing.T) {
 		WithArgs(sqlmock.AnyArg(), 4).
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("inc_01TEST123456789012345678901234"))
 
-	// Insert report request - duplicate
+	// Insert report request - duplicate (INSERT returns no row, id read back)
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "high_severity", sqlmock.AnyArg(), sqlmock.AnyArg(), "UTC", sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST987654321098765432109876", false))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT id FROM report_requests WHERE idempotency_hash").
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109876"))
 
 	mock.ExpectQuery("UPDATE report_requests").
 		WithArgs("rreq_01TEST987654321098765432109876").
@@ -466,7 +473,10 @@ func TestCreateHighSeverityReportRequest_RequeuesStaleRequest(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("inc_01TEST123456789012345678901234"))
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "high_severity", sqlmock.AnyArg(), sqlmock.AnyArg(), "UTC", sqlmock.AnyArg(), sqlmock.AnyArg()).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST987654321098765432109876", false))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+	mock.ExpectQuery("SELECT id FROM report_requests WHERE idempotency_hash").
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109876"))
 	mock.ExpectQuery("UPDATE report_requests").
 		WithArgs("rreq_01TEST987654321098765432109876").
 		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST987654321098765432109876"))
@@ -508,7 +518,7 @@ func TestTriggerDailyReportForDate(t *testing.T) {
 	// Insert report request
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "daily", sqlmock.AnyArg(), sqlmock.AnyArg(), "Asia/Jakarta", sqlmock.AnyArg(), "").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST123456789012345678901234", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST123456789012345678901234"))
 
 	err := s.triggerDailyReportForDate(time.Date(2026, 8, 16, 7, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
@@ -595,7 +605,7 @@ func TestCheckAndTrigger_DailyReport(t *testing.T) {
 
 	mock.ExpectQuery("INSERT INTO report_requests").
 		WithArgs(sqlmock.AnyArg(), "daily", sqlmock.AnyArg(), sqlmock.AnyArg(), "Asia/Jakarta", sqlmock.AnyArg(), "").
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).AddRow("rreq_01TEST123456789012345678901234", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).AddRow("rreq_01TEST123456789012345678901234"))
 
 	err := s.triggerDailyReportForDate(time.Date(2026, 8, 16, 7, 0, 0, 0, time.UTC))
 	require.NoError(t, err)
@@ -754,8 +764,8 @@ func TestDailyReportCoversTheDayThatJustEnded(t *testing.T) {
 			sqlmock.AnyArg(),
 			"",
 		).
-		WillReturnRows(sqlmock.NewRows([]string{"id", "inserted"}).
-			AddRow("rreq_01TEST123456789012345678901234", true))
+		WillReturnRows(sqlmock.NewRows([]string{"id"}).
+			AddRow("rreq_01TEST123456789012345678901234"))
 
 	require.NoError(t, s.checkAndTriggerDaily(now))
 
@@ -955,5 +965,54 @@ func TestProcessCompletedStaleIncidentVerifications_InconclusiveStaysOpen(t *tes
 
 	err := s.processCompletedStaleIncidentVerifications(now)
 	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+func TestCleanupExpiredIdempotencyRecords(t *testing.T) {
+	s, mock := newMockScheduler(t, SchedulerConfig{})
+
+	mock.ExpectExec("DELETE FROM idempotency_records").
+		WithArgs(sqlmock.AnyArg()).
+		WillReturnResult(sqlmock.NewResult(0, 12))
+
+	removed, err := s.cleanupExpiredIdempotencyRecords(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, int64(12), removed)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestEligibilityQueriesUseIncidentIDColumn pins the fix for the scheduler
+// re-scanning the same incidents every tick: the dedup predicate must match
+// report_requests.incident_id, not a substring of the SHA-256 idempotency hash
+// (which never contains the incident id).
+func TestEligibilityQueriesUseIncidentIDColumn(t *testing.T) {
+	s, mock := newMockScheduler(t, SchedulerConfig{HighSeverityThreshold: "high"})
+
+	mock.ExpectQuery(`SELECT id FROM incidents WHERE id = ANY\(\$1\).*rr\.incident_id = incidents\.id`).
+		WithArgs(sqlmock.AnyArg(), 4).
+		WillReturnRows(sqlmock.NewRows([]string{"id"}))
+
+	_, err := s.filterEligibleIncidents(context.Background(), []string{"inc_01TEST111111111111111111111111"})
+	require.NoError(t, err)
+	require.NoError(t, mock.ExpectationsWereMet())
+}
+
+// TestFollowUpTreatsUnknownAsTerminal verifies the follow-up query counts the
+// actual terminal statuses defined by the schema (unknown is terminal; the
+// former "failed" value is not a valid status).
+func TestFollowUpTreatsUnknownAsTerminal(t *testing.T) {
+	s, mock := newMockScheduler(t, SchedulerConfig{
+		EnableHighSeverityAlert: true,
+		HighSeverityThreshold:   "high",
+	})
+
+	mock.ExpectQuery(`SELECT rr.id, rr.incident_id FROM report_requests rr`).
+		WillReturnRows(sqlmock.NewRows([]string{"id", "incident_id"}).
+			AddRow("rreq_01TEST123456789012345678901234", "inc_01TEST111111111111111111111111"))
+	mock.ExpectQuery(`SELECT COUNT\(\*\) FROM investigation_runs.*status IN \('completed', 'unknown', 'failed_terminal'\)`).
+		WithArgs("inc_01TEST111111111111111111111111").
+		WillReturnRows(sqlmock.NewRows([]string{"count"}).AddRow(0))
+
+	require.NoError(t, s.checkHighSeverityFollowUp())
 	require.NoError(t, mock.ExpectationsWereMet())
 }

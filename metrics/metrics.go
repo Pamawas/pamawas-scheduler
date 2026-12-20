@@ -18,6 +18,7 @@ type Metrics struct {
 	SchedulerLeader                 prometheus.Gauge
 	StalledDeliveriesRecoveredTotal prometheus.Counter
 	StalledDeliveriesDetectedTotal  prometheus.Gauge
+	IdempotencyRecordsCleanedTotal  prometheus.Counter
 }
 
 // NewMetrics creates and registers all metrics.
@@ -112,6 +113,14 @@ func NewMetrics() *Metrics {
 				Subsystem: "scheduler",
 				Name:      "stalled_deliveries_detected_total",
 				Help:      "Current number of stalled delivery attempts (lease expired, not yet reclaimed)",
+			},
+		),
+		IdempotencyRecordsCleanedTotal: promauto.NewCounter(
+			prometheus.CounterOpts{
+				Namespace: "pamawas",
+				Subsystem: "scheduler",
+				Name:      "idempotency_records_cleaned_total",
+				Help:      "Total number of expired idempotency records removed",
 			},
 		),
 	}

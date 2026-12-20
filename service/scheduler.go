@@ -449,7 +449,38 @@ func (s *Scheduler) checkAndTrigger() error {
 		log.Error().Err(err).Msg("Failed to enqueue stale incident verifications")
 	}
 
+	// Phase 7: Drop idempotency records expired past the retention grace window.
+	if removed, err := s.cleanupExpiredIdempotencyRecords(s.ctx); err != nil {
+		log.Error().Err(err).Msg("Failed to clean up expired idempotency records")
+	} else if removed > 0 {
+		if s.metrics != nil && s.metrics.IdempotencyRecordsCleanedTotal != nil {
+			s.metrics.IdempotencyRecordsCleanedTotal.Add(float64(removed))
+		}
+		log.Info().Int64("count", removed).Msg("Removed expired idempotency records")
+	}
+
 	return nil
+}
+
+// idempotencyRetention is how long an expired idempotency record is kept past
+// its expires_at before the cleanup sweep removes it. The grace period lets a
+// late retry of a just-expired request still observe the completed result
+// instead of re-executing it; anything older is dead weight.
+const idempotencyRetention = 7 * 24 * time.Hour
+
+// cleanupExpiredIdempotencyRecords deletes idempotency rows whose expiry is
+// past the retention grace window. The scheduler owns this because it is the
+// only singleton (leader-elected) service, so exactly one replica runs it.
+func (s *Scheduler) cleanupExpiredIdempotencyRecords(ctx context.Context) (int64, error) {
+	cutoff := time.Now().Add(-idempotencyRetention)
+	res, err := s.db.ExecContext(ctx, `
+		DELETE FROM idempotency_records
+		WHERE expires_at < $1
+	`, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }
 
 // triggerDailyReportForDate records that a daily report is owed for a date.
@@ -676,27 +707,41 @@ func (s *Scheduler) CreateHighSeverityReportRequest(ctx context.Context, inciden
 	return resp, nil
 }
 
-// insertReportRequest inserts a report request with idempotency
+// insertReportRequest inserts a report request with idempotency.
+//
+// A conflict takes the DO NOTHING path rather than the old no-op
+// `DO UPDATE SET updated_at = report_requests.updated_at`: even that wrote a
+// new row version on every scheduler tick (tens of thousands of dead tuple
+// versions per day for a few hundred rows). DO NOTHING leaves the existing row
+// untouched, and the existing request id is read back with a SELECT.
 func (s *Scheduler) insertReportRequest(ctx context.Context, requestType string, periodStart, periodEnd time.Time, timezone, idempotencyHash, incidentID string) (string, bool, error) {
 	// Generate a new ULID for the request ID
 	requestID := generateULID("rreq")
 
-	query := `
+	var returnedID string
+	err := s.db.QueryRowContext(ctx, `
 		INSERT INTO report_requests (id, request_type, period_start, period_end, timezone, idempotency_hash, incident_id, status, attempts, created_at, updated_at)
 		VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''), 'pending', 0, now(), now())
-		ON CONFLICT (idempotency_hash) DO UPDATE SET
-			updated_at = report_requests.updated_at
-		RETURNING id, (xmax = 0) as inserted
-	`
-
-	var returnedID string
-	var inserted bool
-	err := s.db.QueryRowContext(ctx, query, requestID, requestType, periodStart, periodEnd, timezone, idempotencyHash, incidentID).Scan(&returnedID, &inserted)
-	if err != nil {
+		ON CONFLICT (idempotency_hash) DO NOTHING
+		RETURNING id
+	`, requestID, requestType, periodStart, periodEnd, timezone, idempotencyHash, incidentID).Scan(&returnedID)
+	if err == nil {
+		return returnedID, false, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
 		return "", false, err
 	}
 
-	return returnedID, !inserted, nil
+	// Conflict: the request already exists. Return its id without writing.
+	err = s.db.QueryRowContext(ctx, `
+		SELECT id
+		FROM report_requests
+		WHERE idempotency_hash = $1
+	`, idempotencyHash).Scan(&returnedID)
+	if err != nil {
+		return "", false, err
+	}
+	return returnedID, true, nil
 }
 
 // requeueStaleReportRequests finds all stale report requests (generating with
@@ -891,12 +936,12 @@ func (s *Scheduler) checkHighSeverityFollowUp() error {
 		incidentID := req.incidentID
 
 		// Check whether any investigation run for this incident has reached a
-		// terminal state (completed, failed, or failed_terminal).
+		// terminal state (completed, unknown, or failed_terminal).
 		var terminalCount int
 		err := s.db.QueryRowContext(s.ctx, `
 			SELECT COUNT(*) FROM investigation_runs
 			WHERE incident_id = $1
-			  AND status IN ('completed', 'failed', 'failed_terminal')
+			  AND status IN ('completed', 'unknown', 'failed_terminal')
 		`, incidentID).Scan(&terminalCount)
 		if err != nil {
 			log.Error().Err(err).Str("incident_id", incidentID).Msg("Failed to check investigation status during follow-up")
@@ -960,7 +1005,7 @@ func (s *Scheduler) getEligibleHighSeverityIncidents(ctx context.Context) ([]str
 		AND NOT EXISTS (
 			SELECT 1 FROM report_requests rr
 			WHERE rr.request_type = 'high_severity'
-			AND rr.idempotency_hash LIKE '%' || incidents.id || '%'
+			AND rr.incident_id = incidents.id
 			AND (
 				rr.status = 'generated'
 				OR (rr.status = 'pending' AND rr.updated_at >= now() - interval '10 minutes')
@@ -1018,7 +1063,7 @@ func (s *Scheduler) filterEligibleIncidents(ctx context.Context, incidentIDs []s
 		AND NOT EXISTS (
 			SELECT 1 FROM report_requests rr
 			WHERE rr.request_type = 'high_severity'
-			AND rr.idempotency_hash LIKE '%' || incidents.id || '%'
+			AND rr.incident_id = incidents.id
 			AND (
 				rr.status = 'generated'
 				OR (rr.status = 'pending' AND rr.updated_at >= now() - interval '10 minutes')
